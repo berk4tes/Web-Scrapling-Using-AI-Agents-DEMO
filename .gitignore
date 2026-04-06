@@ -1,0 +1,23 @@
+# API key — never commit
+.api_key
+
+# Runtime output files
+opportunities.json
+results.json
+test_output.txt
+test_results.json
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# OS
+.DS_Store
+desktop.ini
+Thumbs.db
