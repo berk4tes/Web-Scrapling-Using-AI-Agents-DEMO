@@ -92,16 +92,38 @@ Respond with ONLY 3 lines, one query per line, no numbering or extra text."""
     return lines[:3]
 
 
+def generate_fallback_query(profile: dict) -> str:
+    """
+    Returns a simple broad fallback query when initial Quick Search yields too few results.
+    Used when niche fields return < 6 raw results.
+    """
+    field = profile.get("field", "").strip()
+    looking_for = profile.get("looking_for", "scholarship").strip()
+    first_type = looking_for.split(",")[0].strip().split()[0].lower()
+    type_map = {
+        "job": "internship", "work": "internship", "işi": "internship",
+        "burs": "scholarship", "staj": "internship", "fellowship": "fellowship",
+        "grant": "grant", "residency": "grant fellowship",
+    }
+    opp_type = type_map.get(first_type, first_type if first_type else "scholarship")
+    if field:
+        return f"{field} {opp_type}"
+    return f"international {opp_type}"
+
+
 def score_opportunity(opportunity: dict, profile: dict, client: anthropic.Anthropic) -> dict:
     """
     Ask Claude to score a single opportunity against the student profile.
     Returns {"score": int (1-10), "reason": str}.
     """
+    gender_str = profile.get('gender', '')
+    gender_line = f"\n- Gender: {gender_str}" if gender_str and gender_str != 'Not specified' else ""
+
     prompt = f"""Score this opportunity for the student below (1-10).
 
 STUDENT PROFILE:
 - Age: {profile['age']}
-- Nationality: {profile['nationality']}
+- Nationality: {profile['nationality']}{gender_line}
 - Field: {profile['field']}
 - Looking for: {profile['looking_for']}
 
@@ -119,7 +141,7 @@ Scoring guide:
 
 IMPORTANT eligibility rules — score must be 1-2 if ANY of these apply:
 - Country restriction explicitly excludes {profile['nationality']}
-- Gender restriction (e.g. women only, men only) that excludes this student
+- Gender restriction (e.g. women only, men only) that excludes this student{f" (student gender: {profile['gender']})" if profile.get('gender') and profile['gender'] != 'Not specified' else " (student gender not specified - if opportunity is gender-restricted, cap at 4)"}
 - Age restriction that excludes age {profile['age']}
 - Degree/status requirement the student clearly doesn't meet
 Always check eligibility carefully before scoring.

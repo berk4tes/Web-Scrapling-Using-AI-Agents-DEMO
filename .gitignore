@@ -6,6 +6,7 @@ opportunities.json
 results.json
 test_output.txt
 test_results.json
+opportunity_cache.json
 
 # Python cache
 __pycache__/

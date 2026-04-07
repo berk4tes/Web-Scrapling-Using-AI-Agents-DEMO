@@ -8,8 +8,10 @@ from scrapling.fetchers import Fetcher
 from html import unescape
 import re
 import json
+import anthropic
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import opp_cache
 
 TODAY = datetime.now()
 CURRENT_YEAR = TODAY.year
@@ -73,7 +75,35 @@ _ROUNDUP_PATTERN = re.compile(
     r'|^these\s+\d+'                                                 # "These 6 countries provide PhD programs..."
     r'|\boffering\s+over\s+\d+'                                      # "Finland Is Offering Over 900 PhD Scholarships"
     r'|\bover\s+\d+\+?\s+(scholarship|fellowship|phd|program|grant)' # "Over 100 Scholarships..."
-    r'|\d+\s+countries\s+(provide|offer|giving)',                    # "6 countries provide PhD programs..."
+    r'|\d+\s+countries\s+(provide|offer|giving)'                     # "6 countries provide PhD programs..."
+    r'|free\s+online\s+courses?\b'                                   # "Harvard Free Online Courses 2026"
+    r'|\bonline\s+courses?\s+\d{4}\b'                                # "Online Courses 2026"
+    r'|\bpreparation\s+guide\b'                                      # "IELTS Preparation Guide for Beginners"
+    r'|\bbeginners?\s+guide\b'                                       # "A Beginner's Guide to..."
+    r'|^a\s+guide\s+to\s+'                                           # "A Guide to..."
+    r'|\bstep[\s-]by[\s-]step\s+guide\b'                            # "Step-by-Step Guide to..."
+    # ── newly added ───────────────────────────────────────────────────────────
+    r'|^why\s+you\s+should\b'                                        # "Why you should study master's in CS..."
+    r'|\bfull\s+ride\s+scholarships?\b'                              # "Full Ride Scholarships in Europe 2026"
+    r'|\bhow\s+to\s+apply\b'                                         # "...How to Apply" anywhere in title
+    r'|^what\s+(is|are)\s+'                                          # "What is a Fellowship?", "What are the..."
+    r'|^everything\s+you\s+need\s+to\s+know\b'                      # "Everything You Need to Know About..."
+    r'|^\d+\s+(reasons?|ways?|things?|tips?|steps?)\s+'             # "5 Reasons to Apply...", "7 Ways to Win..."
+    r'|\bscholarship\s+essay\b'                                      # "How to Write a Scholarship Essay"
+    r'|\bpersonal\s+statement\b'                                     # "Writing a Personal Statement..."
+    r'|\brecommendation\s+letter\b'                                  # "How to Ask for a Recommendation Letter"
+    r'|\bstudy\s+abroad\s+(guide|tips|advice)\b'                     # "Study Abroad Guide 2026" (programs çıkarıldı)
+    r'|^(about|contact|privacy|terms|category|tag|author|page)\b'   # navigation/meta pages
+    r'|\blist\s+of\s+(scholarship|fellowship|grant|internship)\b'    # "List of Scholarships for..."
+    r'|\b(scholarship|fellowship|internship)s?\s+database\b'        # "Scholarships Database 2026"
+    r'|\bdeadlines?\s+(tracker|calendar|list)\b'                     # "Scholarship Deadlines Tracker"
+    r'|\bfree\s+online\s+courses?\b'                                 # "Harvard Free Online Courses 2026"
+    r'|\bonline\s+courses?\s+\d{4}\b'                               # "Online Courses 2026"
+    r'|\bpreparation\s+guide\b'                                      # "IELTS Preparation Guide for Beginners"
+    r'|\bbeginners?\s+guide\b'                                       # "A Beginner's Guide to..."
+    r'|\ball\s+you\s+need\s+to\s+know\b'                             # "Scholarship vs Fellowship: All you need to know"
+    r'|\bcomprehensive\s+list\b'                                     # "Comprehensive List of Government of Canada..."
+    r'|^(professional|academic)\s+(fellowships?|scholarships?)\s*$', # Category pages: "Professional Fellowships"
     re.IGNORECASE
 )
 
@@ -118,7 +148,7 @@ def _extract_listings(page, domain: str, year_in_url: bool) -> list:
                     href = a["href"]
                     # Prefer title attribute, fall back to link text
                     try:
-                        title = a["title"]
+                        title = re.sub(r'^permanent\s+link\s+to\s+', '', a["title"], flags=re.IGNORECASE).strip()
                     except Exception:
                         title = a.text.strip()
                     if is_valid_link(href, title):
@@ -140,6 +170,24 @@ def _extract_listings(page, domain: str, year_in_url: bool) -> list:
                         results.append({"title": title, "link": href, "source": domain})
                 except Exception:
                     pass
+
+    if results:
+        return results
+
+    # Strategy 3: scan all anchor tags (last resort for non-standard homepage layouts)
+    seen_hrefs = set()
+    for a in page.find_all("a"):
+        try:
+            href = a["href"]
+            try:
+                title = a["title"]
+            except Exception:
+                title = a.text.strip()
+            if is_valid_link(href, title) and href not in seen_hrefs:
+                seen_hrefs.add(href)
+                results.append({"title": title, "link": href, "source": domain})
+        except Exception:
+            pass
 
     return results
 
@@ -272,7 +320,7 @@ def search_opportunities_multi(queries: list, per_site: int = 5) -> list:
     return all_results
 
 
-def scrape_all(per_site: int = 5) -> list:
+def scrape_all(per_site: int = 5, client: anthropic.Anthropic = None) -> list:
     """
     Full Scan: scrape homepages of all sites.
     Fetches `per_site` results from each site independently.
@@ -290,10 +338,12 @@ def scrape_all(per_site: int = 5) -> list:
     for i, opp in enumerate(opportunities):
         print(f"[{i+1}/{len(opportunities)}] {opp['title'][:65]}")
         try:
-            deadline, description, eligibility = scrape_detail(opp["link"])
+            deadline, description, eligibility = scrape_detail(opp["link"], client)
             opp["deadline"] = deadline
             opp["description"] = description
             opp["eligibility"] = eligibility
+            opp_cache.put(opp["link"], deadline, description, eligibility,
+                          title=opp.get("title", ""), source=opp.get("source", ""))
             print(f"  Deadline: {deadline}")
         except Exception as e:
             opp["deadline"] = "Error"
@@ -307,9 +357,10 @@ def scrape_all(per_site: int = 5) -> list:
 
 
 # ── Detail page scraper (generic) ─────────────────────────────────────────────
-def scrape_detail(url: str) -> tuple:
+def scrape_detail_regex(url: str) -> tuple:
     """
-    Scrape deadline, description, and eligibility from an opportunity detail page.
+    Rule-based fallback scraper. Uses regex/HTML selectors to extract
+    deadline, description, and eligibility from an opportunity detail page.
     Returns (deadline, description, eligibility) as strings.
     """
     page = Fetcher().get(url)
@@ -429,6 +480,90 @@ def scrape_detail(url: str) -> tuple:
         print(f"  Parse error: {e}")
 
     return deadline, description, eligibility
+
+
+def scrape_detail_ai(url: str, client: anthropic.Anthropic) -> tuple:
+    """
+    AI-powered detail scraper. Fetches the page, strips HTML to plain text,
+    and asks Claude Haiku to extract deadline/description/eligibility/countries.
+    Returns (deadline, description, eligibility) as strings.
+    """
+    page = Fetcher().get(url)
+    html = page.html_content
+
+    # Remove script, style, nav, footer, header blocks with their content
+    for tag in ["script", "style", "nav", "footer", "header"]:
+        html = re.sub(
+            rf"<{tag}[^>]*>.*?</{tag}>", " ", html,
+            flags=re.DOTALL | re.IGNORECASE
+        )
+
+    # Strip remaining HTML tags, unescape entities, normalize whitespace
+    text = re.sub(r"<[^>]+>", " ", html)
+    text = unescape(text)
+    text = re.sub(r"\s+", " ", text).strip()
+    text = text[:3000]
+
+    prompt = (
+        "Bu bir fırsat/burs sayfasının içeriği. Şu bilgileri JSON olarak çıkar:\n"
+        "{\n"
+        '  "deadline": "son başvuru tarihi (bulunamazsa \'Not specified\')",\n'
+        '  "description": "fırsatın kısa açıklaması (max 3 cümle)",\n'
+        '  "eligibility": "kimler başvurabilir — yaş, ülke, alan, cinsiyet şartları",\n'
+        '  "countries": "hangi ülkelerden başvuru kabul ediliyor (varsa)"\n'
+        "}\n"
+        "Sadece JSON döndür, başka bir şey yazma.\n\n"
+        "Sayfa içeriği:\n"
+        + text
+    )
+
+    response = client.messages.create(
+        model="claude-haiku-4-5-20251001",
+        max_tokens=400,
+        temperature=0,
+        messages=[{"role": "user", "content": prompt}]
+    )
+
+    result_text = response.content[0].text.strip()
+    match = re.search(r"\{.*\}", result_text, re.DOTALL)
+    if not match:
+        raise ValueError(f"AI returned unparseable response: {result_text[:200]}")
+
+    data = json.loads(match.group())
+    deadline = data.get("deadline", "Not specified")
+    description = data.get("description", "")
+    eligibility = data.get("eligibility", "")
+    countries = data.get("countries", "")
+    if countries and countries not in eligibility:
+        eligibility = eligibility.rstrip() + "\n\nProgram Countries:\n" + countries
+
+    return deadline, description, eligibility
+
+
+def scrape_detail(url: str, client: anthropic.Anthropic = None) -> tuple:
+    """
+    Main detail scraper entry point.
+    Checks opp_cache first — returns cached result if available (no network call).
+    Otherwise scrapes: AI if client provided, regex fallback on error or no client.
+    Saves result to cache after scraping.
+    Returns (deadline, description, eligibility) as strings.
+    """
+    cached = opp_cache.get_detail(url)
+    if cached:
+        print(f"  [cache] {url[:60]}")
+        return cached
+
+    if client is not None:
+        try:
+            result = scrape_detail_ai(url, client)
+        except Exception as e:
+            print(f"  AI scrape failed, falling back to regex: {e}")
+            result = scrape_detail_regex(url)
+    else:
+        result = scrape_detail_regex(url)
+
+    opp_cache.put(url, *result)
+    return result
 
 
 if __name__ == "__main__":

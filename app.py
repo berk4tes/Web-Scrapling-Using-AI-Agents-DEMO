@@ -10,11 +10,18 @@ import re
 import streamlit as st
 import anthropic
 from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 TODAY = datetime.now()
 CURRENT_YEAR = TODAY.year
 
 _DATE_FORMATS = ["%B %d, %Y", "%B %d %Y", "%d %B %Y", "%b %d, %Y", "%b %d %Y", "%d %b %Y"]
+# Months for extracting date candidates from compound strings
+_MONTH_NAMES = r'(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec)'
+_DATE_CANDIDATE_RE = re.compile(
+    rf'(\d{{1,2}}\s+{_MONTH_NAMES}\s+\d{{4}}|{_MONTH_NAMES}\s+\d{{1,2}}(?:,\s*|\s+)\d{{4}})',
+    re.IGNORECASE
+)
 
 def parse_deadline(deadline_str: str):
     """Try to parse a deadline string into a datetime. Returns None if unparseable."""
@@ -23,7 +30,18 @@ def parse_deadline(deadline_str: str):
             return datetime.strptime(deadline_str.strip(), fmt)
         except ValueError:
             pass
-    return None
+    # Compound strings like "15 January 2026 (admission) / 13 February 2026 (scholarship)"
+    # Extract all date candidates and return the latest one
+    candidates = _DATE_CANDIDATE_RE.findall(deadline_str)
+    parsed = []
+    for c in candidates:
+        for fmt in _DATE_FORMATS:
+            try:
+                parsed.append(datetime.strptime(c.strip(), fmt))
+                break
+            except ValueError:
+                pass
+    return max(parsed) if parsed else None
 KEY_FILE = os.path.join(os.path.dirname(__file__), ".api_key")
 
 
@@ -40,7 +58,8 @@ def save_key(key: str):
 
 
 from scraper import search_opportunities, search_opportunities_multi, scrape_all, scrape_detail, SITES
-from analyzer import extract_search_query, extract_search_queries, score_opportunity
+import opp_cache
+from analyzer import extract_search_query, extract_search_queries, score_opportunity, generate_fallback_query
 
 N_SITES = len(SITES)
 SITE_NAMES = " · ".join(s["name"] for s in SITES)
@@ -70,10 +89,8 @@ with st.sidebar:
         save_key(api_key)
     st.caption("Get a key at console.anthropic.com")
     st.divider()
-    st.markdown("**How it works:**")
-    st.markdown("1. Claude generates 3 search queries from your profile")
-    st.markdown("2. Scrapling fetches matching opportunities")
-    st.markdown("3. Claude scores each one against your profile")
+    st.metric("Cached opportunities", opp_cache.total(), help="Unique URLs scraped so far — no re-scraping on repeat searches.")
+    st.divider()
 
 # ── Search mode selector ──────────────────────────────────────────────────────
 col_mode, col_limit = st.columns([3, 1])
@@ -106,6 +123,7 @@ with st.form("profile_form"):
     with col1:
         age         = st.text_input("Age",         placeholder="22")
         nationality = st.text_input("Nationality", placeholder="Turkish")
+        gender      = st.selectbox("Gender", options=["Not specified", "Male", "Female", "Other"])
     with col2:
         field       = st.text_input("Field of Study",        placeholder="Computer Science")
         looking_for = st.text_input("What are you looking for?",
@@ -175,6 +193,7 @@ if submitted:
     profile = {
         "age":          age,
         "nationality":  nationality,
+        "gender":       gender,
         "field":        field,
         "looking_for":  looking_for,
     }
@@ -202,19 +221,45 @@ if submitted:
                     step2.update(label="Step 2/3 — No results found", state="error")
                     st.warning("No opportunities found. Try different keywords.")
                     st.stop()
-                st.write(f"Found **{len(opportunities)}** unique opportunities across all queries")
-                for i, opp in enumerate(opportunities):
-                    st.write(f"  [{i+1}/{len(opportunities)}] {opp['title'][:70]}...")
+                if len(opportunities) < 6:
+                    fallback_q = generate_fallback_query(profile)
+                    st.write(f"  Few results — broadening with fallback query: **{fallback_q}**")
+                    extra = search_opportunities(fallback_q, per_site=limit)
+                    seen = {o["link"] for o in opportunities}
+                    for e in extra:
+                        if e["link"] not in seen:
+                            opportunities.append(e)
+                            seen.add(e["link"])
+
+                st.write(f"Found **{len(opportunities)}** unique opportunities across all queries — fetching details in parallel...")
+                progress = st.progress(0)
+                done_count = 0
+
+                def _fetch(opp):
                     try:
-                        deadline, description, eligibility = scrape_detail(opp["link"])
+                        deadline, description, eligibility = scrape_detail(opp["link"], client)
                         opp["deadline"]    = deadline
                         opp["description"] = description
                         opp["eligibility"] = eligibility
+                        opp_cache.put(opp["link"], deadline, description, eligibility,
+                                      title=opp.get("title", ""), source=opp.get("source", ""))
                     except Exception as e:
                         opp["deadline"]    = "Error"
                         opp["description"] = str(e)
                         opp["eligibility"] = ""
-                    scraped_results.append(opp)
+                    return opp
+
+                total_opps = len(opportunities)
+                with ThreadPoolExecutor(max_workers=6) as ex:
+                    futures = {ex.submit(_fetch, opp): opp for opp in opportunities}
+                    for fut in as_completed(futures):
+                        result_opp = fut.result()
+                        scraped_results.append(result_opp)
+                        done_count += 1
+                        progress.progress(done_count / total_opps,
+                                          text=f"  {done_count}/{total_opps} — {result_opp['title'][:55]}...")
+
+                progress.empty()
                 step2.update(label=f"Step 2/3 — Scraped {len(scraped_results)} opportunities", state="complete")
             except Exception as e:
                 step2.update(label="Step 2/3 — Scraping failed", state="error")
@@ -225,7 +270,7 @@ if submitted:
         with st.status("Step 1/3 — Scraping all opportunities from homepage...", expanded=True) as step1:
             try:
                 opportunities = []
-                page_results = scrape_all(per_site=limit)
+                page_results = scrape_all(per_site=limit, client=client)
                 for opp in page_results:
                     st.write(f"  Found: {opp['title'][:70]}...")
                     scraped_results.append(opp)
@@ -256,32 +301,66 @@ if submitted:
             scored_results.append(opp)
 
         scored_results.sort(key=lambda x: x.get("score", 0), reverse=True)
+        st.session_state["scored_results"] = scored_results
+        st.session_state["profile_label"]  = (age, nationality, gender, field, looking_for)
         step3.update(label="Step 3/3 — Analysis complete!", state="complete")
 
-    # ── Results ───────────────────────────────────────────────────────────────
-    st.divider()
-    high   = [o for o in scored_results if o.get("score", 0) >= 7]
-    medium = [o for o in scored_results if 4 <= o.get("score", 0) < 7]
-    low    = [o for o in scored_results if o.get("score", 0) < 4]
+# ── Results (rendered from session_state so sort selector can re-run) ─────────
+if "scored_results" in st.session_state:
+    scored_results = st.session_state["scored_results"]
+    age_l, nat_l, gen_l, fld_l, lf_l = st.session_state["profile_label"]
 
-    st.subheader(f"Results — {len(scored_results)} opportunities analyzed")
-    st.caption(f"Profile: {age} yrs | {nationality} | {field} | looking for: {looking_for}")
+    def _deadline_sort_key(o):
+        dl = o.get("deadline", "")
+        if dl in ("Not specified", "", "Error", None):
+            return datetime(9999, 12, 31)
+        parsed = parse_deadline(dl)
+        if parsed:
+            return parsed
+        m = re.search(r'\b(20\d{2})\b', dl)
+        return datetime(int(m.group(1)), 12, 31) if m else datetime(9999, 12, 31)
+
+    st.divider()
+    col_hdr, col_sort = st.columns([3, 1])
+    with col_hdr:
+        st.subheader(f"Results — {len(scored_results)} opportunities analyzed")
+        gender_label = f" | {gen_l}" if gen_l != "Not specified" else ""
+        st.caption(f"Profile: {age_l} yrs | {nat_l}{gender_label} | {fld_l} | looking for: {lf_l}")
+    with col_sort:
+        sort_by = st.selectbox(
+            "Sort by",
+            options=["Score (high → low)", "Deadline (earliest first)"],
+            index=0,
+            label_visibility="collapsed",
+        )
+
+    if sort_by == "Deadline (earliest first)":
+        display_results = sorted(scored_results, key=_deadline_sort_key)
+    else:
+        display_results = sorted(scored_results, key=lambda x: x.get("score", 0), reverse=True)
+
+    high   = [o for o in display_results if o.get("score", 0) >= 7]
+    medium = [o for o in display_results if 4 <= o.get("score", 0) < 7]
+    low    = [o for o in display_results if o.get("score", 0) < 4]
+
     st.caption(f"High match (7-10): {len(high)}  |  Medium (4-6): {len(medium)}  |  Low (1-3): {len(low)}")
 
-    if high:
-        st.markdown("### ✅ High Match (7–10)")
-        for opp in high:
+    if sort_by == "Deadline (earliest first)":
+        for opp in display_results:
             render_card(opp)
-
-    if medium:
-        st.markdown("### 🟡 Medium Match (4–6)")
-        for opp in medium:
-            render_card(opp)
-
-    if low:
-        st.markdown("### 🔴 Low Match (1–3)")
-        for opp in low:
-            render_card(opp)
+    else:
+        if high:
+            st.markdown("### ✅ High Match (7–10)")
+            for opp in high:
+                render_card(opp)
+        if medium:
+            st.markdown("### 🟡 Medium Match (4–6)")
+            for opp in medium:
+                render_card(opp)
+        if low:
+            st.markdown("### 🔴 Low Match (1–3)")
+            for opp in low:
+                render_card(opp)
 
     if not scored_results:
         st.info("No opportunities could be scored. The search may have returned only blog posts.")
